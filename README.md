@@ -25,7 +25,7 @@ sheaf.add_edge(2, 3).unwrap();
 let lap = SheafLaplacian::from_sheaf(&sheaf).unwrap();
 
 // Compute cohomology
-let cohom = Cohomology::compute(&lap);
+let cohom = Cohomology::compute(&lap).unwrap();
 println!("H⁰ dimension: {}", cohom.h0_dimension);
 
 // Synchronize agents
@@ -33,9 +33,12 @@ let initial = vec![1.0, 0.0, -1.0, 0.0, 0.5, 0.0, -0.5, 0.0];
 let result = synchronize(&sheaf, &initial, 0.1, 1000, 1e-4).unwrap();
 ```
 
-## Test Count
+## Limits
 
-25 tests.
+Dense matrices: the stalk dimensions may total at most 500 and the edge stalks
+5,000. Each edge compares `x_target` with `F x_source`; there are no separate
+edge spaces with two restriction maps. `synchronize` reports `converged` only
+when the disagreement energy reaches your tolerance.
 
 ## License
 

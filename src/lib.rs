@@ -29,6 +29,17 @@ pub enum SheafError {
         actual: usize,
     },
     InvalidStalkDimension(usize),
+    /// A value is non-finite or out of range, or the sheaf was edited into an
+    /// inconsistent state.
+    BadInput(&'static str),
+    /// Larger than the dense routines accept.
+    TooLarge,
+    /// The diffusion step size must be below this.
+    Unstable {
+        limit: f64,
+    },
+    /// Zero and non-zero eigenvalues cannot be told apart in double precision.
+    Unresolved,
     InvalidRestrictionMap {
         rows: usize,
         cols: usize,
@@ -41,6 +52,10 @@ impl fmt::Display for SheafError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SheafError::EmptySheaf => write!(f, "empty sheaf"),
+            SheafError::BadInput(why) => write!(f, "bad input: {why}"),
+            SheafError::TooLarge => write!(f, "too large"),
+            SheafError::Unstable { limit } => write!(f, "dt must be below {limit}"),
+            SheafError::Unresolved => write!(f, "eigenvalues are not resolved"),
             SheafError::NodeNotFound(i) => write!(f, "node {i} not found"),
             SheafError::EdgeNotFound(i, j) => write!(f, "edge ({i},{j}) not found"),
             SheafError::DimensionMismatch { expected, actual } => {
@@ -75,69 +90,117 @@ pub struct Matrix {
     pub data: Vec<f64>,
 }
 
+/// Most entries a [`Matrix`] built by this crate may hold.
+pub const MAX_ENTRIES: usize = 10_000_000;
+/// Largest total stalk dimension (the Laplacian is dense).
+pub const MAX_DIM: usize = 500;
+/// Largest total dimension of the edge stalks.
+pub const MAX_EDGE_DIM: usize = 5_000;
+
 impl Matrix {
-    pub fn zeros(rows: usize, cols: usize) -> Self {
-        Matrix {
-            rows,
-            cols,
-            data: vec![0.0; rows * cols],
+    pub fn zeros(rows: usize, cols: usize) -> Result<Self> {
+        match rows.checked_mul(cols) {
+            Some(n) if n <= MAX_ENTRIES => Ok(Matrix {
+                rows,
+                cols,
+                data: vec![0.0; n],
+            }),
+            _ => Err(SheafError::TooLarge),
         }
     }
 
-    pub fn identity(n: usize) -> Self {
-        let mut m = Self::zeros(n, n);
+    pub fn identity(n: usize) -> Result<Self> {
+        let mut m = Self::zeros(n, n)?;
         for i in 0..n {
             m.data[i * n + i] = 1.0;
         }
-        m
+        Ok(m)
     }
 
-    pub fn from_row_slice(rows: usize, cols: usize, data: &[f64]) -> Self {
-        Matrix {
+    pub fn from_row_slice(rows: usize, cols: usize, data: &[f64]) -> Result<Self> {
+        let m = Matrix {
             rows,
             cols,
             data: data.to_vec(),
+        };
+        m.check()?;
+        Ok(m)
+    }
+
+    /// The data must fill the shape and be finite.
+    fn check(&self) -> Result<()> {
+        if self.rows.checked_mul(self.cols) != Some(self.data.len()) {
+            return Err(SheafError::BadInput("matrix data does not fill its shape"));
+        }
+        if !self.data.iter().all(|x| x.is_finite()) {
+            return Err(SheafError::BadInput("matrix entries must be finite"));
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, i: usize, j: usize) -> Option<f64> {
+        if i < self.rows && j < self.cols {
+            self.data.get(i * self.cols + j).copied()
+        } else {
+            None
         }
     }
 
-    #[inline]
-    pub fn get(&self, i: usize, j: usize) -> f64 {
+    /// Returns false when `(i, j)` is outside the matrix.
+    pub fn set(&mut self, i: usize, j: usize, val: f64) -> bool {
+        if i >= self.rows || j >= self.cols {
+            return false;
+        }
+        match self.data.get_mut(i * self.cols + j) {
+            Some(x) => {
+                *x = val;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn at(&self, i: usize, j: usize) -> f64 {
         self.data[i * self.cols + j]
     }
 
-    #[inline]
-    pub fn set(&mut self, i: usize, j: usize, val: f64) {
-        self.data[i * self.cols + j] = val;
-    }
-
-    /// Transpose.
-    pub fn transpose(&self) -> Self {
-        let mut result = Self::zeros(self.cols, self.rows);
+    pub fn transpose(&self) -> Result<Self> {
+        self.check()?;
+        let mut result = Self::zeros(self.cols, self.rows)?;
         for i in 0..self.rows {
             for j in 0..self.cols {
-                result.data[j * self.rows + i] = self.data[i * self.cols + j];
+                result.data[j * self.rows + i] = self.at(i, j);
             }
         }
-        result
+        Ok(result)
     }
 
-    /// Matrix multiply: self * other.
-    pub fn mul(&self, other: &Self) -> Self {
-        assert_eq!(self.cols, other.rows);
-        let mut result = Self::zeros(self.rows, other.cols);
+    fn same_size(&self, expected: usize, actual: usize) -> Result<()> {
+        if expected == actual {
+            Ok(())
+        } else {
+            Err(SheafError::DimensionMismatch { expected, actual })
+        }
+    }
+
+    pub fn mul(&self, other: &Self) -> Result<Self> {
+        self.check()?;
+        other.check()?;
+        self.same_size(self.cols, other.rows)?;
+        let mut result = Self::zeros(self.rows, other.cols)?;
         for i in 0..self.rows {
-            for j in 0..other.cols {
-                let mut sum = 0.0;
-                for k in 0..self.cols {
-                    sum += self.get(i, k) * other.get(k, j);
+            for k in 0..self.cols {
+                let a = self.at(i, k);
+                if a != 0.0 {
+                    for j in 0..other.cols {
+                        result.data[i * other.cols + j] += a * other.at(k, j);
+                    }
                 }
-                result.set(i, j, sum);
             }
         }
-        result
+        Ok(result)
     }
 
-    /// Multiply by scalar.
     pub fn scale(&self, s: f64) -> Self {
         Matrix {
             rows: self.rows,
@@ -146,89 +209,80 @@ impl Matrix {
         }
     }
 
-    /// Add matrices.
-    pub fn add(&self, other: &Self) -> Self {
-        assert_eq!(self.rows, other.rows);
-        assert_eq!(self.cols, other.cols);
-        Matrix {
+    fn zip(&self, other: &Self, f: fn(f64, f64) -> f64) -> Result<Self> {
+        self.check()?;
+        other.check()?;
+        self.same_size(self.rows, other.rows)?;
+        self.same_size(self.cols, other.cols)?;
+        Ok(Matrix {
             rows: self.rows,
             cols: self.cols,
             data: self
                 .data
                 .iter()
-                .zip(other.data.iter())
-                .map(|(a, b)| a + b)
+                .zip(&other.data)
+                .map(|(&a, &b)| f(a, b))
                 .collect(),
-        }
+        })
     }
 
-    /// Subtract matrices.
-    pub fn sub(&self, other: &Self) -> Self {
-        assert_eq!(self.rows, other.rows);
-        assert_eq!(self.cols, other.cols);
-        Matrix {
-            rows: self.rows,
-            cols: self.cols,
-            data: self
-                .data
-                .iter()
-                .zip(other.data.iter())
-                .map(|(a, b)| a - b)
-                .collect(),
-        }
+    pub fn add(&self, other: &Self) -> Result<Self> {
+        self.zip(other, |a, b| a + b)
     }
 
-    /// Matrix-vector multiply.
-    pub fn mul_vec(&self, v: &[f64]) -> Vec<f64> {
-        assert_eq!(self.cols, v.len());
-        self.data
-            .chunks_exact(self.cols)
-            .map(|row| row.iter().zip(v.iter()).map(|(a, b)| a * b).sum())
-            .collect()
+    pub fn sub(&self, other: &Self) -> Result<Self> {
+        self.zip(other, |a, b| a - b)
     }
 
-    /// Frobenius norm.
+    pub fn mul_vec(&self, v: &[f64]) -> Result<Vec<f64>> {
+        self.check()?;
+        self.same_size(self.cols, v.len())?;
+        Ok((0..self.rows)
+            .map(|i| (0..self.cols).map(|j| self.at(i, j) * v[j]).sum())
+            .collect())
+    }
+
     pub fn frobenius_norm(&self) -> f64 {
         self.data.iter().map(|x| x * x).sum::<f64>().sqrt()
     }
 
     /// Trace (sum of diagonal).
     pub fn trace(&self) -> f64 {
-        (0..self.rows.min(self.cols)).map(|i| self.get(i, i)).sum()
+        (0..self.rows.min(self.cols))
+            .filter_map(|i| self.get(i, i))
+            .sum()
     }
 
     /// Get column as vector.
     pub fn column(&self, j: usize) -> Vec<f64> {
-        (0..self.rows).map(|i| self.get(i, j)).collect()
+        (0..self.rows).filter_map(|i| self.get(i, j)).collect()
     }
 }
 
 /// Dense vector operations.
-pub fn vec_dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+/// `None` when the lengths differ.
+pub fn vec_dot(a: &[f64], b: &[f64]) -> Option<f64> {
+    (a.len() == b.len()).then(|| a.iter().zip(b).map(|(x, y)| x * y).sum())
 }
 
 pub fn vec_norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+    v.iter().fold(0.0f64, |n, x| n.hypot(*x))
 }
 
 pub fn vec_scale(v: &[f64], s: f64) -> Vec<f64> {
     v.iter().map(|x| x * s).collect()
 }
 
-pub fn vec_add(a: &[f64], b: &[f64]) -> Vec<f64> {
-    a.iter().zip(b.iter()).map(|(x, y)| x + y).collect()
+/// `None` when the lengths differ.
+pub fn vec_add(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    (a.len() == b.len()).then(|| a.iter().zip(b).map(|(x, y)| x + y).collect())
 }
 
-pub fn vec_sub(a: &[f64], b: &[f64]) -> Vec<f64> {
-    a.iter().zip(b.iter()).map(|(x, y)| x - y).collect()
+/// `None` when the lengths differ.
+pub fn vec_sub(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    (a.len() == b.len()).then(|| a.iter().zip(b).map(|(x, y)| x - y).collect())
 }
 
-// ============================================================
-// Cellular Sheaf
-// ============================================================
-
-/// An edge in the sheaf with a restriction map.
 #[derive(Debug, Clone)]
 pub struct SheafEdge {
     pub source: usize,
@@ -255,8 +309,11 @@ impl CellularSheaf {
         if stalk_dim == 0 {
             return Err(SheafError::InvalidStalkDimension(0));
         }
+        let total_dim = match stalk_dim.checked_mul(num_nodes) {
+            Some(d) if d <= MAX_DIM => d,
+            _ => return Err(SheafError::TooLarge),
+        };
         let stalk_dims = vec![stalk_dim; num_nodes];
-        let total_dim = stalk_dim * num_nodes;
         Ok(CellularSheaf {
             num_nodes,
             stalk_dims,
@@ -277,7 +334,11 @@ impl CellularSheaf {
                 return Err(SheafError::InvalidStalkDimension(0));
             }
         }
-        let total_dim = stalk_dims.iter().sum();
+        let total_dim = stalk_dims
+            .iter()
+            .try_fold(0usize, |a, &d| a.checked_add(d))
+            .filter(|&d| d <= MAX_DIM)
+            .ok_or(SheafError::TooLarge)?;
         Ok(CellularSheaf {
             num_nodes,
             stalk_dims,
@@ -297,13 +358,14 @@ impl CellularSheaf {
         }
         let sd = self.stalk_dims[source];
         let td = self.stalk_dims[target];
-        let map = if sd == td {
-            Matrix::identity(sd)
-        } else {
-            // Zero map for mismatched dimensions
-            Matrix::zeros(td, sd)
-        };
-        self.add_edge_with_map(source, target, map)
+        // Unequal stalks have no natural map; use add_edge_with_map.
+        if sd != td {
+            return Err(SheafError::DimensionMismatch {
+                expected: sd,
+                actual: td,
+            });
+        }
+        self.add_edge_with_map(source, target, Matrix::identity(sd)?)
     }
 
     /// Add an edge with a custom restriction map.
@@ -329,6 +391,10 @@ impl CellularSheaf {
                 expected_cols,
             });
         }
+        restriction_map.check()?;
+        if self.edge_dim() + expected_rows > MAX_EDGE_DIM {
+            return Err(SheafError::TooLarge);
+        }
         let idx = self.edges.len();
         self.edge_index.insert((source, target), idx);
         self.edges.push(SheafEdge {
@@ -343,10 +409,10 @@ impl CellularSheaf {
     pub fn restriction_map(&self, source: usize, target: usize) -> Option<&Matrix> {
         self.edge_index
             .get(&(source, target))
-            .map(|&idx| &self.edges[idx].restriction_map)
+            .and_then(|&idx| self.edges.get(idx))
+            .map(|e| &e.restriction_map)
     }
 
-    /// Check if an edge exists.
     pub fn has_edge(&self, source: usize, target: usize) -> bool {
         self.edge_index.contains_key(&(source, target))
     }
@@ -366,67 +432,92 @@ impl CellularSheaf {
     }
 
     /// Node offset in the stacked vector.
-    pub fn node_offset(&self, node: usize) -> usize {
-        self.stalk_dims[..node].iter().sum()
+    /// Total dimension of the edge stalks (rows of the coboundary).
+    fn edge_dim(&self) -> usize {
+        self.edges.iter().map(|e| e.restriction_map.rows).sum()
     }
 
-    /// Extract stalk for a node from a stacked cochain.
-    pub fn extract_stalk(&self, node: usize, cochain: &[f64]) -> Vec<f64> {
-        let offset = self.node_offset(node);
-        let dim = self.stalk_dims[node];
-        cochain[offset..offset + dim].to_vec()
+    /// Where the stalk of `node` starts in a cochain.
+    pub fn node_offset(&self, node: usize) -> Option<usize> {
+        self.stalk_dims.get(node)?;
+        self.stalk_dims[..node]
+            .iter()
+            .try_fold(0usize, |a, &d| a.checked_add(d))
     }
 
-    /// Set stalk for a node in a stacked cochain.
+    pub fn extract_stalk(&self, node: usize, cochain: &[f64]) -> Option<Vec<f64>> {
+        let offset = self.node_offset(node)?;
+        let end = offset.checked_add(*self.stalk_dims.get(node)?)?;
+        cochain.get(offset..end).map(<[f64]>::to_vec)
+    }
+
     pub fn set_stalk(&self, node: usize, cochain: &mut [f64], value: &[f64]) -> Result<()> {
-        let dim = self.stalk_dims[node];
+        let missing = SheafError::NodeNotFound(node);
+        let dim = *self.stalk_dims.get(node).ok_or(missing.clone())?;
+        let offset = self.node_offset(node).ok_or(missing)?;
+        let total = cochain.len();
+        let slot = offset
+            .checked_add(dim)
+            .and_then(|end| cochain.get_mut(offset..end))
+            .ok_or(SheafError::DimensionMismatch {
+                expected: self.total_dim,
+                actual: total,
+            })?;
         if value.len() != dim {
             return Err(SheafError::DimensionMismatch {
                 expected: dim,
                 actual: value.len(),
             });
         }
-        let offset = self.node_offset(node);
-        cochain[offset..offset + dim].copy_from_slice(value);
+        slot.copy_from_slice(value);
         Ok(())
     }
 
-    /// Build the coboundary matrix B (for sheaf Laplacian = B^T * B).
-    pub fn coboundary_matrix(&self) -> Matrix {
-        let num_edge_components: usize = self.edges.iter().map(|e| self.stalk_dims[e.target]).sum();
-
-        let mut b = Matrix::zeros(num_edge_components, self.total_dim);
-
-        let mut row_offset = 0;
+    /// `(delta x)_e = x_target - F x_source`, one block of rows per edge.
+    pub fn coboundary_matrix(&self) -> Result<Matrix> {
+        self.validate()?;
+        let mut b = Matrix::zeros(self.edge_dim(), self.total_dim)?;
+        let mut row = 0;
         for edge in &self.edges {
             let dt = self.stalk_dims[edge.target];
             let ds = self.stalk_dims[edge.source];
-            let s_off = self.node_offset(edge.source);
-            let t_off = self.node_offset(edge.target);
-
-            // -R_{ij} block
+            let s_off: usize = self.stalk_dims[..edge.source].iter().sum();
+            let t_off: usize = self.stalk_dims[..edge.target].iter().sum();
             for r in 0..dt {
                 for c in 0..ds {
-                    let val = b.get(row_offset + r, s_off + c) - edge.restriction_map.get(r, c);
-                    b.set(row_offset + r, s_off + c, val);
+                    b.data[(row + r) * b.cols + s_off + c] -= edge.restriction_map.at(r, c);
                 }
+                b.data[(row + r) * b.cols + t_off + r] += 1.0;
             }
-            // I block at target
-            for r in 0..dt {
-                let val = b.get(row_offset + r, t_off + r) + 1.0;
-                b.set(row_offset + r, t_off + r, val);
-            }
-            row_offset += dt;
+            row += dt;
         }
-
-        b
+        Ok(b)
     }
 
-    /// Validate sheaf dimensions.
+    /// The fields are public, so every computation checks them first.
     pub fn validate(&self) -> Result<()> {
+        let total = self
+            .stalk_dims
+            .iter()
+            .try_fold(0usize, |a, &d| a.checked_add(d));
+        if self.stalk_dims.len() != self.num_nodes
+            || total != Some(self.total_dim)
+            || self.total_dim > MAX_DIM
+            || self.stalk_dims.contains(&0)
+        {
+            return Err(SheafError::BadInput("stalk dimensions are inconsistent"));
+        }
+        let mut rows = 0usize;
         for edge in &self.edges {
-            let expected_rows = self.stalk_dims[edge.target];
-            let expected_cols = self.stalk_dims[edge.source];
+            let missing = |n| SheafError::NodeNotFound(n);
+            let expected_cols = *self
+                .stalk_dims
+                .get(edge.source)
+                .ok_or(missing(edge.source))?;
+            let expected_rows = *self
+                .stalk_dims
+                .get(edge.target)
+                .ok_or(missing(edge.target))?;
             if edge.restriction_map.rows != expected_rows
                 || edge.restriction_map.cols != expected_cols
             {
@@ -437,199 +528,154 @@ impl CellularSheaf {
                     expected_cols,
                 });
             }
+            edge.restriction_map.check()?;
+            rows += expected_rows;
+            if rows > MAX_EDGE_DIM {
+                return Err(SheafError::TooLarge);
+            }
         }
         Ok(())
     }
 }
 
-// ============================================================
-// Sheaf Laplacian
-// ============================================================
-
-/// The sheaf Laplacian: L = B^T B.
 #[derive(Debug, Clone)]
 pub struct SheafLaplacian {
     pub matrix: Matrix,
     pub total_dim: usize,
     pub num_nodes: usize,
+    /// Total dimension of the edge stalks.
+    pub edge_dim: usize,
 }
 
 impl SheafLaplacian {
-    /// Construct from a sheaf.
     pub fn from_sheaf(sheaf: &CellularSheaf) -> Result<Self> {
-        sheaf.validate()?;
-        let b = sheaf.coboundary_matrix();
-        let bt = b.transpose();
-        let l = bt.mul(&b);
+        let b = sheaf.coboundary_matrix()?;
+        let matrix = b.transpose()?.mul(&b)?;
+        if !matrix.data.iter().all(|x| x.is_finite()) {
+            return Err(SheafError::BadInput("restriction maps overflow"));
+        }
         Ok(SheafLaplacian {
-            matrix: l,
+            matrix,
             total_dim: sheaf.total_dim,
             num_nodes: sheaf.num_nodes,
+            edge_dim: b.rows,
         })
     }
 
-    /// Apply the Laplacian: L * x.
-    pub fn apply(&self, x: &[f64]) -> Vec<f64> {
+    pub fn apply(&self, x: &[f64]) -> Result<Vec<f64>> {
         self.matrix.mul_vec(x)
     }
 
-    /// Dirichlet energy: x^T L x.
-    pub fn dirichlet_energy(&self, x: &[f64]) -> f64 {
-        let lx = self.apply(x);
-        vec_dot(x, &lx)
+    pub fn dirichlet_energy(&self, x: &[f64]) -> Result<f64> {
+        let lx = self.apply(x)?;
+        Ok(x.iter().zip(&lx).map(|(a, b)| a * b).sum())
     }
 }
 
-// ============================================================
-// Cohomology
-// ============================================================
-
-/// Power iteration eigen-decomposition.
-#[allow(clippy::needless_range_loop)]
-pub fn power_eigen(matrix: &Matrix, k: usize) -> (Vec<f64>, Matrix) {
+/// All eigenvalues (ascending) of a symmetric matrix, with the eigenvectors as
+/// the matching columns, by cyclic Jacobi rotations.
+pub fn symmetric_eigen(matrix: &Matrix) -> Result<(Vec<f64>, Matrix)> {
+    matrix.check()?;
     let n = matrix.rows;
-    let k = k.min(n);
-
-    let mut eigenvalues = vec![0.0; n];
-    let mut eigenvectors = Matrix::zeros(n, n);
-
-    // Find shift
-    let mut shift = 0.0_f64;
+    if matrix.cols != n {
+        return Err(SheafError::BadInput("matrix is not square"));
+    }
+    if n > MAX_DIM {
+        return Err(SheafError::TooLarge);
+    }
+    let scale = matrix.data.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let unit = if scale > 0.0 { scale } else { 1.0 };
+    let mut a: Vec<f64> = matrix.data.iter().map(|x| x / unit).collect();
     for i in 0..n {
-        let diag = matrix.get(i, i);
-        if diag > shift {
-            shift = diag;
-        }
-    }
-
-    // M = shift*I - matrix
-    let mut m = matrix.scale(-1.0);
-    for i in 0..n {
-        m.data[i * n + i] += shift;
-    }
-
-    let mut r = m.clone();
-
-    for ev in 0..k {
-        let mut v: Vec<f64> = (0..n).map(|i| 1.0 / (i + 1 + ev) as f64).collect();
-
-        let max_iter = 3000;
-        let tol = 1e-12;
-        let mut lambda = 0.0;
-
-        for _ in 0..max_iter {
-            let w = r.mul_vec(&v);
-            let norm = vec_norm(&w);
-            if norm < 1e-30 {
-                break;
-            }
-            v = vec_scale(&w, 1.0 / norm);
-
-            let w2 = r.mul_vec(&v);
-            let rq = vec_dot(&v, &w2);
-            if (rq - lambda).abs() < tol {
-                lambda = rq;
-                break;
-            }
-            lambda = rq;
-        }
-
-        eigenvalues[ev] = shift - lambda;
-        for i in 0..n {
-            eigenvectors.set(i, ev, v[i]);
-        }
-
-        // Deflate
-        for i in 0..n {
-            for j in 0..n {
-                let val = r.get(i, j) - lambda * v[i] * v[j];
-                r.set(i, j, val);
+        for j in 0..i {
+            if (a[i * n + j] - a[j * n + i]).abs() > 1e-10 {
+                return Err(SheafError::BadInput("matrix is not symmetric"));
             }
         }
     }
-
-    // Sort ascending
-    for i in 0..n - 1 {
-        for j in (i + 1)..n {
-            if eigenvalues[j] < eigenvalues[i] {
-                eigenvalues.swap(i, j);
-                for row in 0..n {
-                    let tmp = eigenvectors.get(row, i);
-                    eigenvectors.set(row, i, eigenvectors.get(row, j));
-                    eigenvectors.set(row, j, tmp);
+    let mut v = Matrix::identity(n)?.data;
+    for _sweep in 0..60 {
+        let mut rotated = false;
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = a[p * n + q];
+                if apq.abs() <= 1e-15 {
+                    continue;
+                }
+                rotated = true;
+                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
+                let t = theta.signum() / (theta.abs() + theta.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+                for k in 0..n {
+                    for m in [&mut a, &mut v] {
+                        let (x, y) = (m[k * n + p], m[k * n + q]);
+                        m[k * n + p] = c * x - s * y;
+                        m[k * n + q] = s * x + c * y;
+                    }
+                }
+                for k in 0..n {
+                    let (x, y) = (a[p * n + k], a[q * n + k]);
+                    a[p * n + k] = c * x - s * y;
+                    a[q * n + k] = s * x + c * y;
                 }
             }
         }
+        if !rotated {
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&i, &j| a[i * n + i].total_cmp(&a[j * n + j]));
+            let values = order.iter().map(|&i| a[i * n + i] * unit).collect();
+            let mut vectors = Matrix::zeros(n, n)?;
+            for (col, &i) in order.iter().enumerate() {
+                for row in 0..n {
+                    vectors.data[row * n + col] = v[row * n + i];
+                }
+            }
+            return Ok((values, vectors));
+        }
     }
-
-    (eigenvalues, eigenvectors)
+    Err(SheafError::Unresolved)
 }
 
-/// Sheaf cohomology computation.
 #[derive(Debug, Clone)]
 pub struct Cohomology {
-    /// Dimension of H⁰ (global sections = kernel of L).
+    /// Dimension of the global sections (kernel of the coboundary).
     pub h0_dimension: usize,
-    /// Dimension of H¹ (obstructions).
+    /// Dimension of the cokernel of the coboundary.
     pub h1_dimension: usize,
-    /// Eigenvalues of the sheaf Laplacian.
+    /// Laplacian eigenvalues, ascending.
     pub eigenvalues: Vec<f64>,
-    /// Eigenvectors.
     pub eigenvectors: Matrix,
-    /// Spectral gap (smallest non-zero eigenvalue).
-    pub spectral_gap: f64,
+    /// Smallest non-zero eigenvalue; `None` when the Laplacian is zero.
+    pub spectral_gap: Option<f64>,
 }
 
 impl Cohomology {
-    /// Compute sheaf cohomology from the Laplacian.
-    pub fn compute(laplacian: &SheafLaplacian) -> Self {
-        let n = laplacian.total_dim;
-        if n == 0 {
-            return Cohomology {
-                h0_dimension: 0,
-                h1_dimension: 0,
-                eigenvalues: vec![],
-                eigenvectors: Matrix::zeros(0, 0),
-                spectral_gap: 0.0,
-            };
+    pub fn compute(laplacian: &SheafLaplacian) -> Result<Self> {
+        let (eigenvalues, eigenvectors) = symmetric_eigen(&laplacian.matrix)?;
+        let largest = eigenvalues.last().copied().unwrap_or(0.0);
+        let zero = |v: f64| v.abs() <= 1e-11 * largest;
+        if eigenvalues.iter().any(|&v| !zero(v) && v <= 1e-9 * largest) {
+            return Err(SheafError::Unresolved);
         }
-
-        let (eigenvalues, eigenvectors) = power_eigen(&laplacian.matrix, n);
-
-        let h0 = eigenvalues.iter().filter(|&&v| v.abs() < 0.5).count();
-        // For a sheaf on a graph: h1 is harder to define precisely.
-        // We use: h1 = total_dim - rank(B) = dim(ker(B^T))
-        // Approximate via number of "very small" but non-zero eigenvalues
-        let h1 = eigenvalues
-            .iter()
-            .filter(|&&v| v.abs() >= 0.5 && v < 1.0)
-            .count();
-
-        let spectral_gap = eigenvalues
-            .iter()
-            .filter(|&&v| v > 0.5)
-            .cloned()
-            .fold(f64::INFINITY, f64::min);
-
-        Cohomology {
+        let h0 = eigenvalues.iter().filter(|&&v| zero(v)).count();
+        // rank = columns - kernel; the cokernel is the rows the rank leaves.
+        let rank = eigenvalues.len() - h0;
+        let h1 = laplacian
+            .edge_dim
+            .checked_sub(rank)
+            .ok_or(SheafError::BadInput("edge_dim is inconsistent"))?;
+        let spectral_gap = eigenvalues.iter().copied().find(|&v| !zero(v));
+        Ok(Cohomology {
             h0_dimension: h0,
             h1_dimension: h1,
             eigenvalues,
             eigenvectors,
-            spectral_gap: if spectral_gap == f64::INFINITY {
-                0.0
-            } else {
-                spectral_gap
-            },
-        }
+            spectral_gap,
+        })
     }
 }
 
-// ============================================================
-// Agent synchronization
-// ============================================================
-
-/// Agent state in the sheaf framework.
 #[derive(Debug, Clone)]
 pub struct AgentState {
     /// Agent index.
@@ -641,19 +687,18 @@ pub struct AgentState {
 /// Synchronization result.
 #[derive(Debug, Clone)]
 pub struct SyncResult {
-    /// Final state.
     pub state: Vec<f64>,
-    /// Number of iterations.
     pub iterations: usize,
-    /// Whether it converged.
+    /// True only when the disagreement energy is at or below the tolerance.
     pub converged: bool,
-    /// Final Dirichlet energy.
     pub final_energy: f64,
 }
 
-/// Run sheaf diffusion to synchronize agents.
-///
-/// dx/dt = -L * x (heat equation on the sheaf).
+/// Most diffusion steps one call takes.
+pub const MAX_STEPS: usize = 1_000_000;
+
+/// Diffuse `x <- x - dt L x` until the energy `x' L x` is at or below
+/// `tolerance` or `max_steps` run out. `dt` must be below `2 / lambda_max`.
 pub fn synchronize(
     sheaf: &CellularSheaf,
     initial_state: &[f64],
@@ -661,96 +706,100 @@ pub fn synchronize(
     max_steps: usize,
     tolerance: f64,
 ) -> Result<SyncResult> {
-    if initial_state.len() != sheaf.total_dim {
-        return Err(SheafError::DimensionMismatch {
-            expected: sheaf.total_dim,
-            actual: initial_state.len(),
+    check_state(sheaf, initial_state)?;
+    if !(dt > 0.0 && dt.is_finite() && tolerance >= 0.0) {
+        return Err(SheafError::BadInput(
+            "need dt > 0 and a tolerance of 0 or more",
+        ));
+    }
+    let lap = SheafLaplacian::from_sheaf(sheaf)?;
+    let (values, _) = symmetric_eigen(&lap.matrix)?;
+    let largest = values.last().copied().unwrap_or(0.0);
+    if largest > 0.0 && dt * largest >= 2.0 {
+        return Err(SheafError::Unstable {
+            limit: 2.0 / largest,
         });
     }
-
-    let lap = SheafLaplacian::from_sheaf(sheaf)?;
+    // Each step is a dense product; bound the total work.
     let n = sheaf.total_dim;
-    let identity = Matrix::identity(n);
-    let step_matrix = identity.sub(&lap.matrix.scale(dt));
+    let steps = max_steps
+        .min(MAX_STEPS)
+        .min(4_000_000_000 / n.saturating_mul(n).max(1));
 
     let mut state = initial_state.to_vec();
-    let mut converged = false;
     let mut iterations = 0;
-
-    for step in 0..max_steps {
-        let new_state = step_matrix.mul_vec(&state);
-        let energy = lap.dirichlet_energy(&new_state);
-        iterations = step + 1;
-
-        if energy < tolerance {
-            converged = true;
-            state = new_state;
-            break;
+    loop {
+        let flow = lap.apply(&state)?;
+        let energy: f64 = state.iter().zip(&flow).map(|(a, b)| a * b).sum();
+        if !energy.is_finite() {
+            return Err(SheafError::BadInput("the state overflows"));
         }
-
-        let diff: f64 = state
-            .iter()
-            .zip(new_state.iter())
-            .map(|(a, b)| (a - b).powi(2))
-            .sum::<f64>()
-            .sqrt();
-
-        state = new_state;
-
-        if diff < tolerance {
-            converged = true;
-            break;
+        let converged = energy <= tolerance;
+        if converged || iterations == steps {
+            return Ok(SyncResult {
+                state,
+                iterations,
+                converged,
+                final_energy: energy,
+            });
         }
+        for (x, f) in state.iter_mut().zip(&flow) {
+            *x -= dt * f;
+        }
+        iterations += 1;
     }
-
-    let final_energy = lap.dirichlet_energy(&state);
-
-    Ok(SyncResult {
-        state,
-        iterations,
-        converged,
-        final_energy,
-    })
 }
 
-/// Detect structural disagreement: agents whose states diverge from the sheaf constraint.
+fn check_state(sheaf: &CellularSheaf, state: &[f64]) -> Result<()> {
+    sheaf.validate()?;
+    if state.len() != sheaf.total_dim {
+        return Err(SheafError::DimensionMismatch {
+            expected: sheaf.total_dim,
+            actual: state.len(),
+        });
+    }
+    if !state.iter().all(|x| x.is_finite()) {
+        return Err(SheafError::BadInput("the state must be finite"));
+    }
+    Ok(())
+}
+
+/// Edges `(source, target, size)` where `|x_target - F x_source|` exceeds
+/// `threshold`, largest first.
 pub fn detect_disagreement(
     sheaf: &CellularSheaf,
     state: &[f64],
     threshold: f64,
-) -> Vec<(usize, usize, f64)> {
+) -> Result<Vec<(usize, usize, f64)>> {
+    check_state(sheaf, state)?;
+    if threshold.is_nan() {
+        return Err(SheafError::BadInput("threshold is not a number"));
+    }
+    let residual = sheaf.coboundary_matrix()?.mul_vec(state)?;
+    let mut row = 0;
     let mut disagreements = Vec::new();
-
     for edge in &sheaf.edges {
-        let source_stalk = sheaf.extract_stalk(edge.source, state);
-        let target_stalk = sheaf.extract_stalk(edge.target, state);
-
-        // Compute: ||R(source) - target||
-        let mapped = edge.restriction_map.mul_vec(&source_stalk);
-        let diff = vec_sub(&mapped, &target_stalk);
-        let disagreement = vec_norm(&diff);
-
-        if disagreement > threshold {
+        let size = sheaf.stalk_dims[edge.target];
+        let disagreement = vec_norm(&residual[row..row + size]);
+        row += size;
+        // A size that is not a number is reported, never passed.
+        if disagreement.is_nan() || disagreement > threshold {
             disagreements.push((edge.source, edge.target, disagreement));
         }
     }
-
-    // Sort by disagreement magnitude descending
-    disagreements.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
-    disagreements
+    disagreements.sort_by(|a, b| b.2.total_cmp(&a.2));
+    Ok(disagreements)
 }
 
-/// Compute the convergence rate estimate from the spectral gap.
-pub fn convergence_rate(sheaf: &CellularSheaf) -> f64 {
-    let lap = SheafLaplacian::from_sheaf(sheaf);
-    match lap {
-        Ok(l) => {
-            let cohom = Cohomology::compute(&l);
-            cohom.spectral_gap
-        }
-        Err(_) => 0.0,
-    }
+/// The smallest non-zero Laplacian eigenvalue, which sets how fast
+/// [`synchronize`] closes in; `None` when there is nothing to close.
+pub fn convergence_rate(sheaf: &CellularSheaf) -> Result<Option<f64>> {
+    Ok(Cohomology::compute(&SheafLaplacian::from_sheaf(sheaf)?)?.spectral_gap)
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod tests {
@@ -799,13 +848,13 @@ mod tests {
     #[test]
     fn test_custom_restriction_map() {
         let mut sheaf = CellularSheaf::new_uniform(3, 2).unwrap();
-        let map = Matrix::from_row_slice(2, 2, &[1.0, 2.0, 3.0, 4.0]);
+        let map = Matrix::from_row_slice(2, 2, &[1.0, 2.0, 3.0, 4.0]).unwrap();
         sheaf.add_edge_with_map(0, 1, map).unwrap();
         let rm = sheaf.restriction_map(0, 1).unwrap();
-        assert!((rm.get(0, 0) - 1.0).abs() < 1e-10);
-        assert!((rm.get(0, 1) - 2.0).abs() < 1e-10);
-        assert!((rm.get(1, 0) - 3.0).abs() < 1e-10);
-        assert!((rm.get(1, 1) - 4.0).abs() < 1e-10);
+        assert!((rm.get(0, 0).unwrap() - 1.0).abs() < 1e-10);
+        assert!((rm.get(0, 1).unwrap() - 2.0).abs() < 1e-10);
+        assert!((rm.get(1, 0).unwrap() - 3.0).abs() < 1e-10);
+        assert!((rm.get(1, 1).unwrap() - 4.0).abs() < 1e-10);
     }
 
     #[test]
@@ -817,7 +866,7 @@ mod tests {
     #[test]
     fn test_invalid_restriction_map() {
         let mut sheaf = CellularSheaf::new_uniform(3, 2).unwrap();
-        let wrong_map = Matrix::identity(3); // 3x3 instead of 2x2
+        let wrong_map = Matrix::identity(3).unwrap(); // 3x3 instead of 2x2
         assert!(sheaf.add_edge_with_map(0, 1, wrong_map).is_err());
     }
 
@@ -832,10 +881,10 @@ mod tests {
 
     #[test]
     fn test_extract_set_stalk() {
-        let mut sheaf = CellularSheaf::new_uniform(3, 2).unwrap();
+        let sheaf = CellularSheaf::new_uniform(3, 2).unwrap();
         let mut cochain = vec![0.0; 6];
         sheaf.set_stalk(1, &mut cochain, &[3.0, 4.0]).unwrap();
-        let extracted = sheaf.extract_stalk(1, &cochain);
+        let extracted = sheaf.extract_stalk(1, &cochain).unwrap();
         assert!((extracted[0] - 3.0).abs() < 1e-10);
         assert!((extracted[1] - 4.0).abs() < 1e-10);
     }
@@ -844,9 +893,9 @@ mod tests {
     fn test_heterogeneous_stalk_dims() {
         let sheaf = CellularSheaf::new(vec![2, 3, 4]).unwrap();
         assert_eq!(sheaf.total_dim, 9);
-        assert_eq!(sheaf.node_offset(0), 0);
-        assert_eq!(sheaf.node_offset(1), 2);
-        assert_eq!(sheaf.node_offset(2), 5);
+        assert_eq!(sheaf.node_offset(0), Some(0));
+        assert_eq!(sheaf.node_offset(1), Some(2));
+        assert_eq!(sheaf.node_offset(2), Some(5));
     }
 
     #[test]
@@ -871,7 +920,7 @@ mod tests {
         let sheaf = make_line_sheaf(3, 2);
         let lap = SheafLaplacian::from_sheaf(&sheaf).unwrap();
         let x = vec![1.0; 6];
-        let energy = lap.dirichlet_energy(&x);
+        let energy = lap.dirichlet_energy(&x).unwrap();
         // For trivial sheaf, constant signal should have small energy
         // But with bidirectional edges, it won't be exactly zero
         assert!(
@@ -885,7 +934,7 @@ mod tests {
         let sheaf = make_line_sheaf(3, 1);
         let lap = SheafLaplacian::from_sheaf(&sheaf).unwrap();
         let x = vec![1.0, 0.0, -1.0];
-        let energy = lap.dirichlet_energy(&x);
+        let energy = lap.dirichlet_energy(&x).unwrap();
         assert!(energy > 0.0);
     }
 
@@ -893,12 +942,12 @@ mod tests {
     fn test_coboundary_trivial() {
         let mut sheaf = CellularSheaf::new_uniform(2, 2).unwrap();
         sheaf.add_edge(0, 1).unwrap();
-        let b = sheaf.coboundary_matrix();
+        let b = sheaf.coboundary_matrix().unwrap();
         assert_eq!(b.rows, 2);
         assert_eq!(b.cols, 4);
         // Edge (0,1): [-I | I]
-        assert!((b.get(0, 0) - (-1.0)).abs() < 1e-10);
-        assert!((b.get(0, 2) - 1.0).abs() < 1e-10);
+        assert!((b.get(0, 0).unwrap() - (-1.0)).abs() < 1e-10);
+        assert!((b.get(0, 2).unwrap() - 1.0).abs() < 1e-10);
     }
 
     // ---- Cohomology tests ----
@@ -908,7 +957,7 @@ mod tests {
         // Connected graph with trivial sheaf should have h0 >= 1
         let sheaf = make_line_sheaf(3, 1);
         let lap = SheafLaplacian::from_sheaf(&sheaf).unwrap();
-        let cohom = Cohomology::compute(&lap);
+        let cohom = Cohomology::compute(&lap).unwrap();
         assert!(
             cohom.h0_dimension >= 1,
             "Connected trivial sheaf should have h0 >= 1, got {}",
@@ -924,7 +973,7 @@ mod tests {
         sheaf.add_edge(0, 1).unwrap();
         sheaf.add_edge(1, 0).unwrap();
         let lap = SheafLaplacian::from_sheaf(&sheaf).unwrap();
-        let cohom = Cohomology::compute(&lap);
+        let cohom = Cohomology::compute(&lap).unwrap();
         assert!(
             cohom.h0_dimension >= 2,
             "Disconnected graph should have h0 >= 2, got {}",
@@ -936,7 +985,7 @@ mod tests {
     fn test_eigenvalues_nonnegative() {
         let sheaf = make_line_sheaf(4, 2);
         let lap = SheafLaplacian::from_sheaf(&sheaf).unwrap();
-        let cohom = Cohomology::compute(&lap);
+        let cohom = Cohomology::compute(&lap).unwrap();
         for &ev in &cohom.eigenvalues {
             assert!(ev >= -0.5, "Eigenvalue should be non-negative: {ev}");
         }
@@ -946,32 +995,32 @@ mod tests {
 
     #[test]
     fn test_matrix_identity() {
-        let m = Matrix::identity(3);
-        assert!((m.get(0, 0) - 1.0).abs() < 1e-10);
-        assert!((m.get(1, 1) - 1.0).abs() < 1e-10);
-        assert!((m.get(0, 1) - 0.0).abs() < 1e-10);
+        let m = Matrix::identity(3).unwrap();
+        assert!((m.get(0, 0).unwrap() - 1.0).abs() < 1e-10);
+        assert!((m.get(1, 1).unwrap() - 1.0).abs() < 1e-10);
+        assert!((m.get(0, 1).unwrap() - 0.0).abs() < 1e-10);
     }
 
     #[test]
     fn test_matrix_mul() {
-        let a = Matrix::from_row_slice(2, 2, &[1.0, 2.0, 3.0, 4.0]);
-        let b = Matrix::from_row_slice(2, 2, &[5.0, 6.0, 7.0, 8.0]);
-        let c = a.mul(&b);
-        assert!((c.get(0, 0) - 19.0).abs() < 1e-10);
-        assert!((c.get(0, 1) - 22.0).abs() < 1e-10);
-        assert!((c.get(1, 0) - 43.0).abs() < 1e-10);
-        assert!((c.get(1, 1) - 50.0).abs() < 1e-10);
+        let a = Matrix::from_row_slice(2, 2, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let b = Matrix::from_row_slice(2, 2, &[5.0, 6.0, 7.0, 8.0]).unwrap();
+        let c = a.mul(&b).unwrap();
+        assert!((c.get(0, 0).unwrap() - 19.0).abs() < 1e-10);
+        assert!((c.get(0, 1).unwrap() - 22.0).abs() < 1e-10);
+        assert!((c.get(1, 0).unwrap() - 43.0).abs() < 1e-10);
+        assert!((c.get(1, 1).unwrap() - 50.0).abs() < 1e-10);
     }
 
     #[test]
     fn test_matrix_transpose() {
-        let m = Matrix::from_row_slice(2, 3, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        let t = m.transpose();
+        let m = Matrix::from_row_slice(2, 3, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let t = m.transpose().unwrap();
         assert_eq!(t.rows, 3);
         assert_eq!(t.cols, 2);
-        assert!((t.get(0, 0) - 1.0).abs() < 1e-10);
-        assert!((t.get(1, 0) - 2.0).abs() < 1e-10);
-        assert!((t.get(0, 1) - 4.0).abs() < 1e-10);
+        assert!((t.get(0, 0).unwrap() - 1.0).abs() < 1e-10);
+        assert!((t.get(1, 0).unwrap() - 2.0).abs() < 1e-10);
+        assert!((t.get(0, 1).unwrap() - 4.0).abs() < 1e-10);
     }
 
     // ---- Synchronization tests ----
@@ -1019,12 +1068,12 @@ mod tests {
 
         // Agreeing state (close to harmonic)
         let agree = vec![1.0, 1.0, 1.0];
-        let disagreements = detect_disagreement(&sheaf, &agree, 0.1);
+        let disagreements = detect_disagreement(&sheaf, &agree, 0.1).unwrap();
         assert!(disagreements.is_empty(), "Should have no disagreement");
 
         // Disagreeing state
         let disagree = vec![0.0, 10.0, 0.0];
-        let disagreements = detect_disagreement(&sheaf, &disagree, 0.1);
+        let disagreements = detect_disagreement(&sheaf, &disagree, 0.1).unwrap();
         assert!(!disagreements.is_empty(), "Should detect disagreement");
     }
 
@@ -1036,7 +1085,7 @@ mod tests {
         sheaf.add_edge(1, 2).unwrap();
         sheaf.add_edge(2, 1).unwrap();
 
-        let rate = convergence_rate(&sheaf);
+        let rate = convergence_rate(&sheaf).unwrap().unwrap();
         assert!(rate > 0.0, "Convergence rate should be positive: {rate}");
     }
 }
