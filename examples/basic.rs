@@ -16,5 +16,5 @@ fn main() {
 
     // Synchronize agents
     let initial = vec![1.0, 0.0, -1.0, 0.0, 0.5, 0.0, -0.5, 0.0];
-    let result = synchronize(&sheaf, &initial, 0.1, 1000, 1e-4).unwrap();
+    let _result = synchronize(&sheaf, &initial, 0.1, 1000, 1e-4).unwrap();
 }
