@@ -4,12 +4,8 @@
 
 ## Overview
 
-This crate provides functionality for the SuperInstance ecosystem.
-
-## Source Structure
-
-0 Rust source file(s) in `src/`.
-Language: concept
+One source file, `src/lib.rs`: a small dense matrix, the sheaf and its
+coboundary, the Laplacian with a Jacobi eigen-solver, and diffusion.
 
 ## Cross-Repo References
 

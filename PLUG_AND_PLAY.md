@@ -1,24 +1,5 @@
 # PLUG_AND_PLAY — sheaf-agents
 
-> *Integration guide.*
-
-
-## Feature Flags
-
-| Feature | Default | Description |
-|---------|---------|-------------|
-| `std` | yes | Standard library |
-| `alloc` | yes | Allocator support |
-
-## Integration
-
-Import `sheaf_agents` in your project to access the functionality.
-
-```
-use sheaf_agents::{};
-```
-
-## Compatibility
-
-- **Rust edition**: 2021+
-- **Targets**: All tier-1 Rust targets
+`cargo add sheaf-agents` (see crates.io). The crate has no dependencies and no
+feature flags. The public items are `CellularSheaf`, `SheafLaplacian`,
+`Cohomology`, `synchronize`, `detect_disagreement` and `convergence_rate`.
