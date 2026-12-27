@@ -9,4 +9,7 @@ repository = "https://github.com/SuperInstance/sheaf-agents"
 keywords = ["sheaf", "cohomology", "agents", "topology", "distributed"]
 categories = ["mathematics", "science"]
 
+homepage = "https://github.com/SuperInstance/sheaf-agents"
+documentation = "https://docs.rs/sheaf-agents"
+readme = "README.md"
 [dependencies]
