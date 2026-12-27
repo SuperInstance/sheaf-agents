@@ -40,6 +40,19 @@ Dense matrices: the stalk dimensions may total at most 500 and the edge stalks
 edge spaces with two restriction maps. `synchronize` reports `converged` only
 when the disagreement energy reaches your tolerance.
 
+## Installation
+
+```toml
+[dependencies]
+sheaf-agents = "0.2"
+```
+
+## Links
+
+- API docs: https://docs.rs/sheaf-agents
+- crates.io: https://crates.io/crates/sheaf-agents
+- Sibling crate: [sheaf-cohomology](https://crates.io/crates/sheaf-cohomology)
+
 ## License
 
 MIT
